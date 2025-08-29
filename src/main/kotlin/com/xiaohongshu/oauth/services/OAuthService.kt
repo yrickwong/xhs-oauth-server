@@ -1,0 +1,357 @@
+package com.xiaohongshu.oauth.services
+
+import com.xiaohongshu.oauth.models.database.*
+import com.xiaohongshu.oauth.models.request.RefreshTokenRequest
+import com.xiaohongshu.oauth.models.request.TokenRequest
+import com.xiaohongshu.oauth.models.response.ErrorResponse
+import com.xiaohongshu.oauth.models.response.TokenResponse
+import com.xiaohongshu.oauth.models.response.UserInfoResponse
+import com.xiaohongshu.oauth.utils.CryptoUtils
+import com.xiaohongshu.oauth.utils.JWTUtils
+import com.xiaohongshu.oauth.utils.ValidationUtils
+import io.ktor.http.*
+import io.ktor.server.application.*
+import org.jetbrains.exposed.sql.and
+import org.jetbrains.exposed.sql.transactions.transaction
+import java.time.LocalDateTime
+import java.time.ZoneOffset
+
+/**
+ * OAuth 核心服务类
+ * 
+ * 处理 OAuth 2.0 + PKCE 授权流程的核心逻辑
+ */
+class OAuthService(private val config: ApplicationConfig) {
+    
+    private val jwtSecret = config.property("oauth.jwt.secret").getString()
+    private val jwtIssuer = config.property("oauth.jwt.issuer").getString()
+    private val jwtAudience = config.property("oauth.jwt.audience").getString()
+    private val jwtExpiration = config.property("oauth.jwt.expiration").getString().toLong()
+    
+    private val authCodeExpiration = config.property("oauth.security.auth-code-expiration").getString().toLong()
+    private val refreshTokenExpiration = config.property("oauth.security.refresh-token-expiration").getString().toLong()
+    
+    /**
+     * 生成授权码
+     * 
+     * 模拟用户在小红书 App 中完成授权后生成授权码的过程
+     */
+    fun generateAuthCode(
+        appId: String,
+        userId: String,
+        scopes: String,
+        redirectUri: String?,
+        codeChallenge: String?,
+        codeChallengeMethod: String?,
+        state: String?
+    ): Result<String> = transaction {
+        try {
+            // 验证应用
+            val app = ApplicationEntity.findById(appId)
+                ?: return@transaction Result.failure(Exception("无效的应用ID"))
+            
+            if (!app.isActive) {
+                return@transaction Result.failure(Exception("应用已被禁用"))
+            }
+            
+            // 验证用户
+            val user = UserEntity.findById(userId)
+                ?: return@transaction Result.failure(Exception("无效的用户ID"))
+            
+            // 验证权限范围
+            if (!ValidationUtils.isValidScope(scopes)) {
+                return@transaction Result.failure(Exception("无效的权限范围"))
+            }
+            
+            // 验证 PKCE 参数
+            if (!ValidationUtils.isValidPKCEMethod(codeChallengeMethod)) {
+                return@transaction Result.failure(Exception("无效的 PKCE 挑战方法"))
+            }
+            
+            if (!ValidationUtils.isValidPKCEChallenge(codeChallenge, codeChallengeMethod)) {
+                return@transaction Result.failure(Exception("无效的 PKCE 挑战码"))
+            }
+            
+            // 生成授权码
+            val authCode = CryptoUtils.generateAuthCode()
+            val expiresAt = LocalDateTime.now().plusSeconds(authCodeExpiration)
+            
+            // 保存授权码
+            AuthCodeEntity.new {
+                code = authCode
+                this.appId = appId
+                this.userId = userId
+                this.scopes = scopes
+                this.redirectUri = redirectUri
+                this.codeChallenge = codeChallenge
+                this.codeChallengeMethod = codeChallengeMethod
+                this.state = state
+                this.expiresAt = expiresAt
+            }
+            
+            Result.success(authCode)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+    
+    /**
+     * 授权码换取访问令牌
+     */
+    fun exchangeCodeForToken(request: TokenRequest): Result<TokenResponse> = transaction {
+        try {
+            // 验证基本参数
+            if (!ValidationUtils.isValidGrantType(request.grantType)) {
+                return@transaction Result.failure(Exception("不支持的授权类型"))
+            }
+            
+            if (!ValidationUtils.isValidClientCredentials(request.clientId, request.clientSecret)) {
+                return@transaction Result.failure(Exception("无效的客户端凭证"))
+            }
+            
+            // 查找授权码
+            val authCodeEntity = AuthCodeEntity.find {
+                (AuthCodes.code eq request.code) and 
+                (AuthCodes.isUsed eq false) and
+                (AuthCodes.appId eq request.clientId)
+            }.firstOrNull() ?: return@transaction Result.failure(Exception("无效的授权码"))
+            
+            // 检查授权码是否过期
+            if (authCodeEntity.expiresAt.isBefore(LocalDateTime.now())) {
+                return@transaction Result.failure(Exception("授权码已过期"))
+            }
+            
+            // 验证应用凭证
+            val app = ApplicationEntity.findById(request.clientId)
+                ?: return@transaction Result.failure(Exception("无效的应用ID"))
+            
+            if (app.secret != request.clientSecret) {
+                return@transaction Result.failure(Exception("无效的应用密钥"))
+            }
+            
+            // 验证 PKCE（如果存在）
+            if (authCodeEntity.codeChallenge != null) {
+                if (request.codeVerifier == null) {
+                    return@transaction Result.failure(Exception("缺少 PKCE 代码验证器"))
+                }
+                
+                if (!ValidationUtils.isValidPKCEVerifier(request.codeVerifier)) {
+                    return@transaction Result.failure(Exception("无效的 PKCE 代码验证器"))
+                }
+                
+                if (!CryptoUtils.verifyPKCEChallenge(
+                        request.codeVerifier, 
+                        authCodeEntity.codeChallenge!!, 
+                        authCodeEntity.codeChallengeMethod
+                    )) {
+                    return@transaction Result.failure(Exception("PKCE 验证失败"))
+                }
+            }
+            
+            // 标记授权码为已使用
+            authCodeEntity.isUsed = true
+            
+            // 获取用户信息
+            val user = UserEntity.findById(authCodeEntity.userId)
+                ?: return@transaction Result.failure(Exception("用户不存在"))
+            
+            // 生成访问令牌
+            val accessTokenValue = JWTUtils.generateAccessToken(
+                secret = jwtSecret,
+                issuer = jwtIssuer,
+                audience = jwtAudience,
+                userId = authCodeEntity.userId,
+                appId = request.clientId,
+                scopes = authCodeEntity.scopes,
+                expirationSeconds = jwtExpiration
+            )
+            
+            // 保存访问令牌
+            val accessToken = AccessTokenEntity.new {
+                token = accessTokenValue
+                appId = request.clientId
+                userId = authCodeEntity.userId
+                scopes = authCodeEntity.scopes
+                expiresAt = LocalDateTime.now().plusSeconds(jwtExpiration)
+            }
+            
+            // 生成刷新令牌
+            val refreshTokenValue = JWTUtils.generateRefreshToken(
+                secret = jwtSecret,
+                issuer = jwtIssuer,
+                audience = jwtAudience,
+                userId = authCodeEntity.userId,
+                appId = request.clientId,
+                accessTokenId = accessToken.id.value.toString(),
+                expirationSeconds = refreshTokenExpiration
+            )
+            
+            // 保存刷新令牌
+            RefreshTokenEntity.new {
+                token = refreshTokenValue
+                appId = request.clientId
+                userId = authCodeEntity.userId
+                accessTokenId = accessToken.id.value
+                expiresAt = LocalDateTime.now().plusSeconds(refreshTokenExpiration)
+            }
+            
+            // 构建响应
+            val response = TokenResponse(
+                accessToken = accessTokenValue,
+                tokenType = "Bearer",
+                expiresIn = jwtExpiration,
+                refreshToken = refreshTokenValue,
+                scope = authCodeEntity.scopes,
+                openId = user.openId,
+                unionId = user.unionId
+            )
+            
+            Result.success(response)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+    
+    /**
+     * 刷新访问令牌
+     */
+    fun refreshAccessToken(request: RefreshTokenRequest): Result<TokenResponse> = transaction {
+        try {
+            // 验证客户端凭证
+            val app = ApplicationEntity.findById(request.clientId)
+                ?: return@transaction Result.failure(Exception("无效的应用ID"))
+            
+            if (app.secret != request.clientSecret) {
+                return@transaction Result.failure(Exception("无效的应用密钥"))
+            }
+            
+            // 查找刷新令牌
+            val refreshTokenEntity = RefreshTokenEntity.find {
+                (RefreshTokens.token eq request.refreshToken) and
+                (RefreshTokens.isUsed eq false) and
+                (RefreshTokens.appId eq request.clientId)
+            }.firstOrNull() ?: return@transaction Result.failure(Exception("无效的刷新令牌"))
+            
+            // 检查刷新令牌是否过期
+            if (refreshTokenEntity.expiresAt.isBefore(LocalDateTime.now())) {
+                return@transaction Result.failure(Exception("刷新令牌已过期"))
+            }
+            
+            // 标记旧的刷新令牌为已使用
+            refreshTokenEntity.isUsed = true
+            
+            // 撤销关联的访问令牌
+            val oldAccessToken = AccessTokenEntity.findById(refreshTokenEntity.accessTokenId)
+            oldAccessToken?.isRevoked = true
+            
+            // 获取用户信息
+            val user = UserEntity.findById(refreshTokenEntity.userId)
+                ?: return@transaction Result.failure(Exception("用户不存在"))
+            
+            // 生成新的访问令牌
+            val newAccessTokenValue = JWTUtils.generateAccessToken(
+                secret = jwtSecret,
+                issuer = jwtIssuer,
+                audience = jwtAudience,
+                userId = refreshTokenEntity.userId,
+                appId = request.clientId,
+                scopes = oldAccessToken?.scopes ?: "basic_info,user_profile",
+                expirationSeconds = jwtExpiration
+            )
+            
+            // 保存新访问令牌
+            val newAccessToken = AccessTokenEntity.new {
+                token = newAccessTokenValue
+                appId = request.clientId
+                userId = refreshTokenEntity.userId
+                scopes = oldAccessToken?.scopes ?: "basic_info,user_profile"
+                expiresAt = LocalDateTime.now().plusSeconds(jwtExpiration)
+            }
+            
+            // 生成新刷新令牌
+            val newRefreshTokenValue = JWTUtils.generateRefreshToken(
+                secret = jwtSecret,
+                issuer = jwtIssuer,
+                audience = jwtAudience,
+                userId = refreshTokenEntity.userId,
+                appId = request.clientId,
+                accessTokenId = newAccessToken.id.value.toString(),
+                expirationSeconds = refreshTokenExpiration
+            )
+            
+            // 保存新刷新令牌
+            RefreshTokenEntity.new {
+                token = newRefreshTokenValue
+                appId = request.clientId
+                userId = refreshTokenEntity.userId
+                accessTokenId = newAccessToken.id.value
+                expiresAt = LocalDateTime.now().plusSeconds(refreshTokenExpiration)
+            }
+            
+            // 构建响应
+            val response = TokenResponse(
+                accessToken = newAccessTokenValue,
+                tokenType = "Bearer",
+                expiresIn = jwtExpiration,
+                refreshToken = newRefreshTokenValue,
+                scope = newAccessToken.scopes,
+                openId = user.openId,
+                unionId = user.unionId
+            )
+            
+            Result.success(response)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+    
+    /**
+     * 获取用户信息
+     */
+    fun getUserInfo(accessToken: String): Result<UserInfoResponse> = transaction {
+        try {
+            // 验证访问令牌
+            val decodedJWT = JWTUtils.verifyToken(accessToken, jwtSecret, jwtIssuer, jwtAudience)
+                ?: return@transaction Result.failure(Exception("无效的访问令牌"))
+            
+            // 检查令牌是否过期
+            if (JWTUtils.isTokenExpired(decodedJWT)) {
+                return@transaction Result.failure(Exception("访问令牌已过期"))
+            }
+            
+            // 检查令牌类型
+            if (decodedJWT.getClaim("type")?.asString() != "access_token") {
+                return@transaction Result.failure(Exception("无效的令牌类型"))
+            }
+            
+            // 查找数据库中的令牌记录（检查是否被撤销）
+            val tokenEntity = AccessTokenEntity.find {
+                (AccessTokens.token eq accessToken) and
+                (AccessTokens.isRevoked eq false)
+            }.firstOrNull() ?: return@transaction Result.failure(Exception("令牌已被撤销"))
+            
+            // 获取用户信息
+            val userId = JWTUtils.extractUserId(decodedJWT)
+                ?: return@transaction Result.failure(Exception("无效的用户ID"))
+            
+            val user = UserEntity.findById(userId)
+                ?: return@transaction Result.failure(Exception("用户不存在"))
+            
+            // 构建用户信息响应
+            val response = UserInfoResponse(
+                openId = user.openId,
+                unionId = user.unionId,
+                nickname = user.nickname,
+                avatar = user.avatar,
+                userId = user.id.value,
+                isVerified = user.isVerified,
+                gender = user.gender,
+                location = user.location
+            )
+            
+            Result.success(response)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+}

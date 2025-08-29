@@ -1,0 +1,27 @@
+version: '3.8'
+
+services:
+  xhs-oauth-server:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      - KTOR_ENV=production
+    volumes:
+      - ./logs:/app/logs
+    restart: unless-stopped
+    
+  # 可选：添加数据库服务（如果需要持久化存储）
+  # postgres:
+  #   image: postgres:15
+  #   environment:
+  #     POSTGRES_DB: xhs_oauth
+  #     POSTGRES_USER: oauth_user
+  #     POSTGRES_PASSWORD: oauth_pass
+  #   volumes:
+  #     - postgres_data:/var/lib/postgresql/data
+  #   ports:
+  #     - "5432:5432"
+
+# volumes:
+#   postgres_data:
