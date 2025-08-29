@@ -11,6 +11,7 @@ import com.xiaohongshu.oauth.utils.JWTUtils
 import com.xiaohongshu.oauth.utils.ValidationUtils
 import io.ktor.http.*
 import io.ktor.server.application.*
+import io.ktor.server.config.*
 import org.jetbrains.exposed.sql.and
 import org.jetbrains.exposed.sql.transactions.transaction
 import java.time.LocalDateTime
