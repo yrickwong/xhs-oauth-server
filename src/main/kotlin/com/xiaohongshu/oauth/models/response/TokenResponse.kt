@@ -4,30 +4,40 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /**
- * OAuth 令牌响应数据模型
- * 
- * 与 Android SDK 中的 TokenResponse 保持一致
+ * OAuth 令牌响应数据模型 - 新API格式
  */
 @Serializable
 data class TokenResponse(
-    @SerialName("access_token")
+    @SerialName("code")
+    val code: Int,
+
+    @SerialName("success")
+    val success: Boolean,
+
+    @SerialName("msg")
+    val msg: String,
+
+    @SerialName("data")
+    val data: TokenData?
+)
+
+@Serializable
+data class TokenData(
+    @SerialName("accessToken")
     val accessToken: String,
     
-    @SerialName("token_type")
-    val tokenType: String = "Bearer",
-    
-    @SerialName("expires_in")
+    @SerialName("expiresIn")
     val expiresIn: Long,
     
-    @SerialName("refresh_token")
+    @SerialName("refreshToken")
     val refreshToken: String? = null,
+    
+    @SerialName("openId")
+    val openId: String? = null,
     
     @SerialName("scope")
     val scope: String? = null,
     
-    @SerialName("open_id")
-    val openId: String? = null,
-    
-    @SerialName("union_id")
+    @SerialName("unionid")
     val unionId: String? = null
 )

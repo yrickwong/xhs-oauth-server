@@ -1,10 +1,18 @@
 package com.xiaohongshu.oauth.services
 
 import com.xiaohongshu.oauth.models.database.*
+import com.xiaohongshu.oauth.models.request.AuthInfoRequest
+import com.xiaohongshu.oauth.models.request.AuthorizeRequest
 import com.xiaohongshu.oauth.models.request.RefreshTokenRequest
 import com.xiaohongshu.oauth.models.request.TokenRequest
+import com.xiaohongshu.oauth.models.response.AuthInfoResponse
+import com.xiaohongshu.oauth.models.response.AuthInfoData
+import com.xiaohongshu.oauth.models.response.AuthorizeResponse
+import com.xiaohongshu.oauth.models.response.AuthorizeData
 import com.xiaohongshu.oauth.models.response.ErrorResponse
+import com.xiaohongshu.oauth.models.response.ScopeInfo
 import com.xiaohongshu.oauth.models.response.TokenResponse
+import com.xiaohongshu.oauth.models.response.TokenData
 import com.xiaohongshu.oauth.models.response.UserInfoResponse
 import com.xiaohongshu.oauth.utils.CryptoUtils
 import com.xiaohongshu.oauth.utils.JWTUtils
@@ -31,6 +39,119 @@ class OAuthService(private val config: ApplicationConfig) {
     
     private val authCodeExpiration = config.property("oauth.security.auth-code-expiration").getString().toLong()
     private val refreshTokenExpiration = config.property("oauth.security.refresh-token-expiration").getString().toLong()
+    
+    /**
+     * 获取授权信息 - 新API
+     */
+    fun getAuthInfo(request: AuthInfoRequest): Result<AuthInfoResponse> = transaction {
+        try {
+            // 验证应用
+            val app = ApplicationEntity.findById(request.appId)
+                ?: return@transaction Result.failure(Exception("无效的应用ID"))
+            
+            if (!app.isActive) {
+                return@transaction Result.failure(Exception("应用已被禁用"))
+            }
+            
+            // 模拟检查用户是否已授权（这里简化处理）
+            val isAuthorized = false // 实际应检查用户session
+            
+            val response = if (isAuthorized) {
+                // 已授权，直接返回授权码
+                val authCode = CryptoUtils.generateAuthCode()
+                AuthInfoResponse(
+                    code = 0,
+                    success = true,
+                    msg = "成功",
+                    data = AuthInfoData(
+                        authorized = true,
+                        code = authCode,
+                        state = request.state ?: "",
+                        appName = "",
+                        appIcon = "",
+                        entity = "",
+                        appType = "移动应用",
+                        scopes = emptyList()
+                    )
+                )
+            } else {
+                // 未授权，返回授权页信息
+                val scopes = listOf(
+                    ScopeInfo(
+                        scope = "snsapi_userinfo",
+                        title = "获取用户信息",
+                        subTitle = "获取您的昵称、头像等基本信息",
+                        mandatory = true
+                    )
+                )
+                
+                AuthInfoResponse(
+                    code = 0,
+                    success = true,
+                    msg = "成功",
+                    data = AuthInfoData(
+                        authorized = false,
+                        code = "",
+                        state = request.state ?: "",
+                        appName = app.name,
+                        appIcon = "",
+                        entity = "",
+                        appType = "移动应用",
+                        scopes = scopes
+                    )
+                )
+            }
+            
+            Result.success(response)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+    
+    /**
+     * 用户授权确认 - 新API
+     */
+    fun authorizeUser(request: AuthorizeRequest): Result<AuthorizeResponse> = transaction {
+        try {
+            // 验证应用
+            val app = ApplicationEntity.findById(request.appId)
+                ?: return@transaction Result.failure(Exception("无效的应用ID"))
+            
+            if (!app.isActive) {
+                return@transaction Result.failure(Exception("应用已被禁用"))
+            }
+            
+            // 生成授权码
+            val authCode = CryptoUtils.generateAuthCode()
+            val expiresAt = LocalDateTime.now().plusSeconds(authCodeExpiration)
+            
+            // 保存授权码
+            AuthCodeEntity.new {
+                code = authCode
+                this.appId = request.appId
+                this.userId = "test_user_123" // 模拟用户ID
+                this.scopes = request.scopes.joinToString(",")
+                this.state = request.state
+                this.codeChallenge = null
+                this.codeChallengeMethod = null
+                this.expiresAt = expiresAt
+            }
+            
+            val response = AuthorizeResponse(
+                code = 0,
+                success = true,
+                msg = "成功",
+                data = AuthorizeData(
+                    code = authCode,
+                    state = request.state
+                )
+            )
+            
+            Result.success(response)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
     
     /**
      * 生成授权码
@@ -97,24 +218,15 @@ class OAuthService(private val config: ApplicationConfig) {
     }
     
     /**
-     * 授权码换取访问令牌
+     * 授权码换取访问令牌 - 新API格式
      */
-    fun exchangeCodeForToken(request: TokenRequest): Result<TokenResponse> = transaction {
+    fun exchangeCodeForToken(request: TokenRequest): Result<com.xiaohongshu.oauth.models.response.TokenResponse> = transaction {
         try {
-            // 验证基本参数
-            if (!ValidationUtils.isValidGrantType(request.grantType)) {
-                return@transaction Result.failure(Exception("不支持的授权类型"))
-            }
-            
-            if (!ValidationUtils.isValidClientCredentials(request.clientId, request.clientSecret)) {
-                return@transaction Result.failure(Exception("无效的客户端凭证"))
-            }
-            
             // 查找授权码
             val authCodeEntity = AuthCodeEntity.find {
                 (AuthCodes.code eq request.code) and 
                 (AuthCodes.isUsed eq false) and
-                (AuthCodes.appId eq request.clientId)
+                (AuthCodes.appId eq request.appId)
             }.firstOrNull() ?: return@transaction Result.failure(Exception("无效的授权码"))
             
             // 检查授权码是否过期
@@ -123,31 +235,15 @@ class OAuthService(private val config: ApplicationConfig) {
             }
             
             // 验证应用凭证
-            val app = ApplicationEntity.findById(request.clientId)
+            val app = ApplicationEntity.findById(request.appId)
                 ?: return@transaction Result.failure(Exception("无效的应用ID"))
             
-            if (app.secret != request.clientSecret) {
+            if (app.secret != request.appSecret) {
                 return@transaction Result.failure(Exception("无效的应用密钥"))
             }
             
-            // 验证 PKCE（如果存在）
-            if (authCodeEntity.codeChallenge != null) {
-                if (request.codeVerifier == null) {
-                    return@transaction Result.failure(Exception("缺少 PKCE 代码验证器"))
-                }
-                
-                if (!ValidationUtils.isValidPKCEVerifier(request.codeVerifier)) {
-                    return@transaction Result.failure(Exception("无效的 PKCE 代码验证器"))
-                }
-                
-                if (!CryptoUtils.verifyPKCEChallenge(
-                        request.codeVerifier, 
-                        authCodeEntity.codeChallenge!!, 
-                        authCodeEntity.codeChallengeMethod
-                    )) {
-                    return@transaction Result.failure(Exception("PKCE 验证失败"))
-                }
-            }
+            // 当前版本暂时跳过PKCE验证（下期支持）
+            // 下期将支持: code_verifier, redirect_uri, grant_type 参数
             
             // 标记授权码为已使用
             authCodeEntity.isUsed = true
@@ -162,7 +258,7 @@ class OAuthService(private val config: ApplicationConfig) {
                 issuer = jwtIssuer,
                 audience = jwtAudience,
                 userId = authCodeEntity.userId,
-                appId = request.clientId,
+                appId = request.appId,
                 scopes = authCodeEntity.scopes,
                 expirationSeconds = jwtExpiration
             )
@@ -170,7 +266,7 @@ class OAuthService(private val config: ApplicationConfig) {
             // 保存访问令牌
             val accessToken = AccessTokenEntity.new {
                 token = accessTokenValue
-                appId = request.clientId
+                appId = request.appId
                 userId = authCodeEntity.userId
                 scopes = authCodeEntity.scopes
                 expiresAt = LocalDateTime.now().plusSeconds(jwtExpiration)
@@ -182,7 +278,7 @@ class OAuthService(private val config: ApplicationConfig) {
                 issuer = jwtIssuer,
                 audience = jwtAudience,
                 userId = authCodeEntity.userId,
-                appId = request.clientId,
+                appId = request.appId,
                 accessTokenId = accessToken.id.value.toString(),
                 expirationSeconds = refreshTokenExpiration
             )
@@ -190,21 +286,25 @@ class OAuthService(private val config: ApplicationConfig) {
             // 保存刷新令牌
             RefreshTokenEntity.new {
                 token = refreshTokenValue
-                appId = request.clientId
+                appId = request.appId
                 userId = authCodeEntity.userId
                 accessTokenId = accessToken.id.value
                 expiresAt = LocalDateTime.now().plusSeconds(refreshTokenExpiration)
             }
             
-            // 构建响应
-            val response = TokenResponse(
-                accessToken = accessTokenValue,
-                tokenType = "Bearer",
-                expiresIn = jwtExpiration,
-                refreshToken = refreshTokenValue,
-                scope = authCodeEntity.scopes,
-                openId = user.openId,
-                unionId = user.unionId
+            // 构建响应 - 新格式
+            val response = com.xiaohongshu.oauth.models.response.TokenResponse(
+                code = 0,
+                success = true,
+                msg = "成功",
+                data = TokenData(
+                    accessToken = accessTokenValue,
+                    expiresIn = jwtExpiration,
+                    refreshToken = refreshTokenValue,
+                    openId = user.openId,
+                    scope = request.scopes?.joinToString(",") ?: "snsapi_userinfo",
+                    unionId = user.unionId
+                )
             )
             
             Result.success(response)
@@ -214,23 +314,23 @@ class OAuthService(private val config: ApplicationConfig) {
     }
     
     /**
-     * 刷新访问令牌
+     * 刷新访问令牌 - 新API格式
      */
-    fun refreshAccessToken(request: RefreshTokenRequest): Result<TokenResponse> = transaction {
+    fun refreshAccessToken(request: RefreshTokenRequest): Result<com.xiaohongshu.oauth.models.response.TokenResponse> = transaction {
         try {
-            // 验证客户端凭证
-            val app = ApplicationEntity.findById(request.clientId)
+            // 验证应用
+            val app = ApplicationEntity.findById(request.appId)
                 ?: return@transaction Result.failure(Exception("无效的应用ID"))
             
-            if (app.secret != request.clientSecret) {
-                return@transaction Result.failure(Exception("无效的应用密钥"))
+            if (!app.isActive) {
+                return@transaction Result.failure(Exception("应用已被禁用"))
             }
             
             // 查找刷新令牌
             val refreshTokenEntity = RefreshTokenEntity.find {
                 (RefreshTokens.token eq request.refreshToken) and
                 (RefreshTokens.isUsed eq false) and
-                (RefreshTokens.appId eq request.clientId)
+                (RefreshTokens.appId eq request.appId)
             }.firstOrNull() ?: return@transaction Result.failure(Exception("无效的刷新令牌"))
             
             // 检查刷新令牌是否过期
@@ -255,7 +355,7 @@ class OAuthService(private val config: ApplicationConfig) {
                 issuer = jwtIssuer,
                 audience = jwtAudience,
                 userId = refreshTokenEntity.userId,
-                appId = request.clientId,
+                appId = request.appId,
                 scopes = oldAccessToken?.scopes ?: "basic_info,user_profile",
                 expirationSeconds = jwtExpiration
             )
@@ -263,7 +363,7 @@ class OAuthService(private val config: ApplicationConfig) {
             // 保存新访问令牌
             val newAccessToken = AccessTokenEntity.new {
                 token = newAccessTokenValue
-                appId = request.clientId
+                appId = request.appId
                 userId = refreshTokenEntity.userId
                 scopes = oldAccessToken?.scopes ?: "basic_info,user_profile"
                 expiresAt = LocalDateTime.now().plusSeconds(jwtExpiration)
@@ -275,7 +375,7 @@ class OAuthService(private val config: ApplicationConfig) {
                 issuer = jwtIssuer,
                 audience = jwtAudience,
                 userId = refreshTokenEntity.userId,
-                appId = request.clientId,
+                appId = request.appId,
                 accessTokenId = newAccessToken.id.value.toString(),
                 expirationSeconds = refreshTokenExpiration
             )
@@ -283,21 +383,25 @@ class OAuthService(private val config: ApplicationConfig) {
             // 保存新刷新令牌
             RefreshTokenEntity.new {
                 token = newRefreshTokenValue
-                appId = request.clientId
+                appId = request.appId
                 userId = refreshTokenEntity.userId
                 accessTokenId = newAccessToken.id.value
                 expiresAt = LocalDateTime.now().plusSeconds(refreshTokenExpiration)
             }
             
-            // 构建响应
-            val response = TokenResponse(
-                accessToken = newAccessTokenValue,
-                tokenType = "Bearer",
-                expiresIn = jwtExpiration,
-                refreshToken = newRefreshTokenValue,
-                scope = newAccessToken.scopes,
-                openId = user.openId,
-                unionId = user.unionId
+            // 构建响应 - 新格式
+            val response = com.xiaohongshu.oauth.models.response.TokenResponse(
+                code = 0,
+                success = true,
+                msg = "成功",
+                data = TokenData(
+                    accessToken = newAccessTokenValue,
+                    expiresIn = jwtExpiration,
+                    refreshToken = newRefreshTokenValue,
+                    openId = user.openId,
+                    scope = "snsapi_userinfo",
+                    unionId = user.unionId
+                )
             )
             
             Result.success(response)

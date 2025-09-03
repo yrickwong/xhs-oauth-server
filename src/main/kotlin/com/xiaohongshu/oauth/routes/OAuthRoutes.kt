@@ -1,7 +1,11 @@
 package com.xiaohongshu.oauth.routes
 
+import com.xiaohongshu.oauth.models.request.AuthInfoRequest
+import com.xiaohongshu.oauth.models.request.AuthorizeRequest
 import com.xiaohongshu.oauth.models.request.RefreshTokenRequest
 import com.xiaohongshu.oauth.models.request.TokenRequest
+import com.xiaohongshu.oauth.models.response.AuthInfoResponse
+import com.xiaohongshu.oauth.models.response.AuthorizeResponse
 import com.xiaohongshu.oauth.models.response.ErrorResponse
 import com.xiaohongshu.oauth.services.OAuthService
 import io.ktor.http.*
@@ -15,160 +19,182 @@ import io.ktor.server.routing.*
 fun Route.oauthRouting() {
     val oauthService = OAuthService(application.environment.config)
     
-    route("/oauth") {
+    // 新的小红书API路径结构
+    route("/api/sns/v1/oauth2") {
+        
         /**
-         * POST /oauth/token - 获取访问令牌
-         * 
-         * 支持 application/json 和 application/x-www-form-urlencoded 两种请求格式
-         * 与 Android SDK 完全兼容
+         * POST /api/sns/v1/oauth2/auth_info - 获取授权信息
          */
-        post("/token") {
+        post("/auth_info") {
             try {
-                val contentType = call.request.contentType()
-                
-                val tokenRequest = when {
-                    contentType.match(ContentType.Application.Json) -> {
-                        call.receive<TokenRequest>()
-                    }
-                    contentType.match(ContentType.Application.FormUrlEncoded) -> {
-                        val parameters = call.receiveParameters()
-                        TokenRequest(
-                            grantType = parameters["grant_type"] ?: "authorization_code",
-                            code = parameters["code"] ?: "",
-                            clientId = parameters["client_id"] ?: "",
-                            clientSecret = parameters["client_secret"] ?: "",
-                            redirectUri = parameters["redirect_uri"],
-                            codeVerifier = parameters["code_verifier"]
-                        )
-                    }
-                    else -> {
-                        call.respond(
-                            HttpStatusCode.BadRequest,
-                            ErrorResponse(
-                                error = ErrorResponse.INVALID_REQUEST,
-                                errorDescription = "不支持的Content-Type",
-                                errorCode = ErrorResponse.ERROR_INVALID_PARAMS
-                            )
-                        )
-                        return@post
-                    }
-                }
-                
-                val result = oauthService.exchangeCodeForToken(tokenRequest)
+                val request = call.receive<AuthInfoRequest>()
+                val result = oauthService.getAuthInfo(request)
                 
                 result.fold(
-                    onSuccess = { tokenResponse ->
-                        call.respond(HttpStatusCode.OK, tokenResponse)
+                    onSuccess = { response ->
+                        call.respond(HttpStatusCode.OK, response)
                     },
                     onFailure = { error ->
-                        val errorResponse = when (error.message) {
-                            "无效的授权码", "授权码已过期" -> ErrorResponse(
-                                error = ErrorResponse.INVALID_GRANT,
-                                errorDescription = error.message!!,
-                                errorCode = ErrorResponse.ERROR_AUTH_FAILED
-                            )
-                            "无效的应用ID", "无效的应用密钥" -> ErrorResponse(
-                                error = ErrorResponse.INVALID_CLIENT,
-                                errorDescription = error.message!!,
-                                errorCode = ErrorResponse.ERROR_AUTH_FAILED
-                            )
-                            "PKCE 验证失败", "缺少 PKCE 代码验证器", "无效的 PKCE 代码验证器" -> ErrorResponse(
-                                error = ErrorResponse.INVALID_PKCE,
-                                errorDescription = error.message!!,
-                                errorCode = ErrorResponse.ERROR_AUTH_FAILED
-                            )
-                            else -> ErrorResponse(
-                                error = ErrorResponse.SERVER_ERROR,
-                                errorDescription = error.message ?: "未知错误",
-                                errorCode = ErrorResponse.ERROR_UNKNOWN
-                            )
-                        }
+                        val errorResponse = AuthInfoResponse(
+                            code = 1,
+                            success = false,
+                            msg = error.message ?: "获取授权信息失败",
+                            data = null
+                        )
                         call.respond(HttpStatusCode.BadRequest, errorResponse)
                     }
                 )
             } catch (e: Exception) {
-                call.respond(
-                    HttpStatusCode.BadRequest,
-                    ErrorResponse(
-                        error = ErrorResponse.INVALID_REQUEST,
-                        errorDescription = "请求格式错误: ${e.message}",
-                        errorCode = ErrorResponse.ERROR_INVALID_PARAMS
-                    )
+                val errorResponse = AuthInfoResponse(
+                    code = 1,
+                    success = false,
+                    msg = "请求格式错误: ${e.message}",
+                    data = null
                 )
+                call.respond(HttpStatusCode.BadRequest, errorResponse)
             }
         }
         
         /**
-         * POST /oauth/refresh_token - 刷新访问令牌
+         * POST /api/sns/v1/oauth2/authorize - 用户授权确认
          */
-        post("/refresh_token") {
+        post("/authorize") {
             try {
-                val contentType = call.request.contentType()
-                
-                val refreshRequest = when {
-                    contentType.match(ContentType.Application.Json) -> {
-                        call.receive<RefreshTokenRequest>()
-                    }
-                    contentType.match(ContentType.Application.FormUrlEncoded) -> {
-                        val parameters = call.receiveParameters()
-                        RefreshTokenRequest(
-                            grantType = parameters["grant_type"] ?: "refresh_token",
-                            refreshToken = parameters["refresh_token"] ?: "",
-                            clientId = parameters["client_id"] ?: "",
-                            clientSecret = parameters["client_secret"] ?: ""
-                        )
-                    }
-                    else -> {
-                        call.respond(
-                            HttpStatusCode.BadRequest,
-                            ErrorResponse(
-                                error = ErrorResponse.INVALID_REQUEST,
-                                errorDescription = "不支持的Content-Type",
-                                errorCode = ErrorResponse.ERROR_INVALID_PARAMS
-                            )
-                        )
-                        return@post
-                    }
-                }
-                
-                val result = oauthService.refreshAccessToken(refreshRequest)
+                val request = call.receive<AuthorizeRequest>()
+                val result = oauthService.authorizeUser(request)
                 
                 result.fold(
-                    onSuccess = { tokenResponse ->
-                        call.respond(HttpStatusCode.OK, tokenResponse)
+                    onSuccess = { response ->
+                        call.respond(HttpStatusCode.OK, response)
                     },
                     onFailure = { error ->
-                        val errorResponse = when (error.message) {
-                            "无效的刷新令牌", "刷新令牌已过期" -> ErrorResponse(
-                                error = ErrorResponse.INVALID_GRANT,
-                                errorDescription = error.message!!,
-                                errorCode = ErrorResponse.ERROR_TOKEN_EXPIRED
-                            )
-                            "无效的应用ID", "无效的应用密钥" -> ErrorResponse(
-                                error = ErrorResponse.INVALID_CLIENT,
-                                errorDescription = error.message!!,
-                                errorCode = ErrorResponse.ERROR_AUTH_FAILED
-                            )
-                            else -> ErrorResponse(
-                                error = ErrorResponse.SERVER_ERROR,
-                                errorDescription = error.message ?: "未知错误",
-                                errorCode = ErrorResponse.ERROR_UNKNOWN
-                            )
-                        }
+                        val errorResponse = AuthorizeResponse(
+                            code = 1,
+                            success = false,
+                            msg = error.message ?: "授权失败",
+                            data = null
+                        )
                         call.respond(HttpStatusCode.BadRequest, errorResponse)
                     }
                 )
             } catch (e: Exception) {
+                val errorResponse = AuthorizeResponse(
+                    code = 1,
+                    success = false,
+                    msg = "请求格式错误: ${e.message}",
+                    data = null
+                )
+                call.respond(HttpStatusCode.BadRequest, errorResponse)
+            }
+        }
+        /**
+         * POST /api/sns/v1/oauth2/access_token - 获取访问令牌
+         */
+        post("/access_token") {
+            try {
+                val request = call.receive<TokenRequest>()
+                val result = oauthService.exchangeCodeForToken(request)
+                
+                result.fold(
+                    onSuccess = { response ->
+                        call.respond(HttpStatusCode.OK, response)
+                    },
+                    onFailure = { error ->
+                        val errorResponse = com.xiaohongshu.oauth.models.response.TokenResponse(
+                            code = 1,
+                            success = false,
+                            msg = error.message ?: "获取访问令牌失败",
+                            data = null
+                        )
+                        call.respond(HttpStatusCode.BadRequest, errorResponse)
+                    }
+                )
+            } catch (e: Exception) {
+                val errorResponse = com.xiaohongshu.oauth.models.response.TokenResponse(
+                    code = 1,
+                    success = false,
+                    msg = "请求格式错误: ${e.message}",
+                    data = null
+                )
+                call.respond(HttpStatusCode.BadRequest, errorResponse)
+            }
+        }
+        
+        /**
+         * POST /api/sns/v1/oauth2/refresh_token - 刷新访问令牌
+         */
+        post("/refresh_token") {
+            try {
+                val request = call.receive<RefreshTokenRequest>()
+                val result = oauthService.refreshAccessToken(request)
+                
+                result.fold(
+                    onSuccess = { response ->
+                        call.respond(HttpStatusCode.OK, response)
+                    },
+                    onFailure = { error ->
+                        val errorResponse = com.xiaohongshu.oauth.models.response.TokenResponse(
+                            code = 1,
+                            success = false,
+                            msg = error.message ?: "刷新令牌失败",
+                            data = null
+                        )
+                        call.respond(HttpStatusCode.BadRequest, errorResponse)
+                    }
+                )
+            } catch (e: Exception) {
+                val errorResponse = com.xiaohongshu.oauth.models.response.TokenResponse(
+                    code = 1,
+                    success = false,
+                    msg = "请求格式错误: ${e.message}",
+                    data = null
+                )
+                call.respond(HttpStatusCode.BadRequest, errorResponse)
+            }
+        }
+    }
+    
+    // 保留v2路径用于用户信息接口
+    route("/api/sns/v2/user") {
+        /**
+         * POST /api/sns/v2/user/account_info - 获取用户信息
+         */
+        post("/account_info") {
+            try {
+                // 假设请求体包含access_token
+                val parameters = call.receiveText()
+                val result = oauthService.getUserInfo(parameters)
+                
+                result.fold(
+                    onSuccess = { userInfo ->
+                        call.respond(HttpStatusCode.OK, userInfo)
+                    },
+                    onFailure = { error ->
+                        call.respond(
+                            HttpStatusCode.Unauthorized,
+                            ErrorResponse(
+                                error = ErrorResponse.EXPIRED_TOKEN,
+                                errorDescription = error.message ?: "获取用户信息失败",
+                                errorCode = ErrorResponse.ERROR_TOKEN_EXPIRED
+                            )
+                        )
+                    }
+                )
+            } catch (e: Exception) {
                 call.respond(
-                    HttpStatusCode.BadRequest,
+                    HttpStatusCode.InternalServerError,
                     ErrorResponse(
-                        error = ErrorResponse.INVALID_REQUEST,
-                        errorDescription = "请求格式错误: ${e.message}",
-                        errorCode = ErrorResponse.ERROR_INVALID_PARAMS
+                        error = ErrorResponse.SERVER_ERROR,
+                        errorDescription = "服务器内部错误: ${e.message}",
+                        errorCode = ErrorResponse.ERROR_UNKNOWN
                     )
                 )
             }
         }
+    }
+    
+    // 保留旧的oauth路径用于向后兼容
+    route("/oauth") {
         
         /**
          * GET /oauth/userinfo - 获取用户信息
@@ -287,6 +313,116 @@ fun Route.oauthRouting() {
                     )
                 }
             )
+        }
+    }
+    
+    // 标准OAuth路径 - 用于Demo App调用
+    route("/oauth") {
+        
+        /**
+         * POST /oauth/token - 获取访问令牌 (标准OAuth格式)
+         */
+        post("/token") {
+            try {
+                val contentType = call.request.contentType()
+                
+                // 支持表单和JSON两种格式
+                val tokenRequest = if (contentType.match(ContentType.Application.FormUrlEncoded)) {
+                    // 处理表单格式
+                    val parameters = call.receiveParameters()
+                    TokenRequest(
+                        appId = parameters["client_id"] ?: "",
+                        appSecret = parameters["client_secret"] ?: "",
+                        code = parameters["code"] ?: "",
+                        scopes = parameters["scope"]?.split(",")
+                    )
+                } else {
+                    // 处理JSON格式
+                    call.receive<TokenRequest>()
+                }
+                
+                val result = oauthService.exchangeCodeForToken(tokenRequest)
+                
+                result.fold(
+                    onSuccess = { response ->
+                        // 转换为标准OAuth格式
+                        val standardResponse = mapOf(
+                            "access_token" to response.data?.accessToken,
+                            "token_type" to "Bearer",
+                            "expires_in" to response.data?.expiresIn,
+                            "refresh_token" to response.data?.refreshToken,
+                            "scope" to response.data?.scope,
+                            "open_id" to response.data?.openId,
+                            "union_id" to response.data?.unionId
+                        )
+                        call.respond(HttpStatusCode.OK, standardResponse)
+                    },
+                    onFailure = { error ->
+                        val errorResponse = mapOf(
+                            "error" to "invalid_grant",
+                            "error_description" to (error.message ?: "获取访问令牌失败")
+                        )
+                        call.respond(HttpStatusCode.BadRequest, errorResponse)
+                    }
+                )
+            } catch (e: Exception) {
+                val errorResponse = mapOf(
+                    "error" to "invalid_request",
+                    "error_description" to "请求格式错误: ${e.message}"
+                )
+                call.respond(HttpStatusCode.BadRequest, errorResponse)
+            }
+        }
+        
+        /**
+         * POST /oauth/refresh_token - 刷新访问令牌 (标准OAuth格式)
+         */
+        post("/refresh_token") {
+            try {
+                val contentType = call.request.contentType()
+                
+                // 支持表单和JSON两种格式
+                val refreshRequest = if (contentType.match(ContentType.Application.FormUrlEncoded)) {
+                    val parameters = call.receiveParameters()
+                    RefreshTokenRequest(
+                        appId = parameters["client_id"] ?: "",
+                        refreshToken = parameters["refresh_token"] ?: ""
+                    )
+                } else {
+                    call.receive<RefreshTokenRequest>()
+                }
+                
+                val result = oauthService.refreshAccessToken(refreshRequest)
+                
+                result.fold(
+                    onSuccess = { response ->
+                        // 转换为标准OAuth格式
+                        val standardResponse = mapOf(
+                            "access_token" to response.data?.accessToken,
+                            "token_type" to "Bearer",
+                            "expires_in" to response.data?.expiresIn,
+                            "refresh_token" to response.data?.refreshToken,
+                            "scope" to response.data?.scope,
+                            "open_id" to response.data?.openId,
+                            "union_id" to response.data?.unionId
+                        )
+                        call.respond(HttpStatusCode.OK, standardResponse)
+                    },
+                    onFailure = { error ->
+                        val errorResponse = mapOf(
+                            "error" to "invalid_grant",
+                            "error_description" to (error.message ?: "刷新令牌失败")
+                        )
+                        call.respond(HttpStatusCode.BadRequest, errorResponse)
+                    }
+                )
+            } catch (e: Exception) {
+                val errorResponse = mapOf(
+                    "error" to "invalid_request",
+                    "error_description" to "请求格式错误: ${e.message}"
+                )
+                call.respond(HttpStatusCode.BadRequest, errorResponse)
+            }
         }
     }
 }
